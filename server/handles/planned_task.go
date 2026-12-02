@@ -1,6 +1,7 @@
 package handles
 
 import (
+	"encoding/json"
 	"strconv"
 
 	"github.com/OpenListTeam/OpenList/v4/internal/conf"
@@ -31,6 +32,17 @@ func validatePlannedTask(c *gin.Context, t *model.PlannedTask) bool {
 		return false
 	}
 	return true
+}
+
+// plannedTaskReq binds a client-supplied planned task while ignoring the
+// server-managed timestamp fields: the frontend sends created_at/updated_at
+// as "" for new tasks, which time.Time cannot parse. The embedded
+// PlannedTask's timestamp fields stay zero; GORM fills them on create, and
+// the update handler restores the stored CreatedAt before saving.
+type plannedTaskReq struct {
+	model.PlannedTask
+	CreatedAt json.RawMessage `json:"created_at"`
+	UpdatedAt json.RawMessage `json:"updated_at"`
 }
 
 func ListPlannedTasks(c *gin.Context) {
@@ -66,53 +78,59 @@ func GetPlannedTask(c *gin.Context) {
 }
 
 func CreatePlannedTask(c *gin.Context) {
-	var req model.PlannedTask
+	var req plannedTaskReq
 	if err := c.ShouldBind(&req); err != nil {
 		common.ErrorResp(c, err, 400)
 		return
 	}
-	if !validatePlannedTask(c, &req) {
+	task := req.PlannedTask
+	if !validatePlannedTask(c, &task) {
 		return
 	}
 	if user, ok := c.Request.Context().Value(conf.UserKey).(*model.User); ok {
-		req.CreatorID = user.ID
+		task.CreatorID = user.ID
 	}
-	if err := db.CreatePlannedTask(&req); err != nil {
+	if err := db.CreatePlannedTask(&task); err != nil {
 		common.ErrorResp(c, err, 500, true)
 		return
 	}
-	if req.Enabled {
-		if err := planned.RegisterTask(&req); err != nil {
+	if task.Enabled {
+		if err := planned.RegisterTask(&task); err != nil {
 			common.ErrorResp(c, err, 500, true)
 			return
 		}
 	}
-	common.SuccessResp(c, req)
+	common.SuccessResp(c, task)
 }
 
 func UpdatePlannedTask(c *gin.Context) {
-	var req model.PlannedTask
+	var req plannedTaskReq
 	if err := c.ShouldBind(&req); err != nil {
 		common.ErrorResp(c, err, 400)
 		return
 	}
-	if _, err := db.GetPlannedTaskByID(req.ID); err != nil {
+	task := req.PlannedTask
+	existing, err := db.GetPlannedTaskByID(task.ID)
+	if err != nil {
 		common.ErrorStrResp(c, "planned task not found", 404)
 		return
 	}
-	if !validatePlannedTask(c, &req) {
+	// created_at is server-managed: keep the stored value so Save does not
+	// overwrite it with zero; GORM refreshes updated_at on save.
+	task.CreatedAt = existing.CreatedAt
+	if !validatePlannedTask(c, &task) {
 		return
 	}
-	if err := db.UpdatePlannedTask(&req); err != nil {
+	if err := db.UpdatePlannedTask(&task); err != nil {
 		common.ErrorResp(c, err, 500, true)
 		return
 	}
 	// re-register: RegisterTask handles both enabled and disabled cases
-	if err := planned.RegisterTask(&req); err != nil {
+	if err := planned.RegisterTask(&task); err != nil {
 		common.ErrorResp(c, err, 500, true)
 		return
 	}
-	common.SuccessResp(c, req)
+	common.SuccessResp(c, task)
 }
 
 func DeletePlannedTask(c *gin.Context) {
@@ -219,12 +237,12 @@ func ListPlannedTaskActions(c *gin.Context) {
 // ValidatePlannedTaskSchedule validates a schedule config and returns the
 // next 5 run times, used by the frontend form for live preview.
 func ValidatePlannedTaskSchedule(c *gin.Context) {
-	var req model.PlannedTask
+	var req plannedTaskReq
 	if err := c.ShouldBind(&req); err != nil {
 		common.ErrorResp(c, err, 400)
 		return
 	}
-	nexts, err := planned.ValidateSchedule(&req, 5)
+	nexts, err := planned.ValidateSchedule(&req.PlannedTask, 5)
 	if err != nil {
 		common.ErrorResp(c, err, 400)
 		return
