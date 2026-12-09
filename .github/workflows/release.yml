@@ -50,9 +50,9 @@ jobs:
           echo "building $TAG at $(git rev-parse --short HEAD)"
 
       - name: Setup Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
-          go-version: '1.27.3'
+          go-version: '1.27.4'
 
       - name: Fetch rolling frontend
         # "dev web" = 只拉 FRONTEND_REPO edge(rolling) dist 到 public/dist
