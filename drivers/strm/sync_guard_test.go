@@ -145,9 +145,6 @@ func writeTestFile(t *testing.T, path string) {
 }
 
 func TestDeleteExtraFilesSyncFlow(t *testing.T) {
-	orig := syncConfirmInterval
-	syncConfirmInterval = 0
-	defer func() { syncConfirmInterval = orig }()
 
 	local := filepath.Join(t.TempDir(), "strm")
 	writeTestFile(t, filepath.Join(local, "keep.strm"))
@@ -159,6 +156,9 @@ func TestDeleteExtraFilesSyncFlow(t *testing.T) {
 	writeTestFile(t, filepath.Join(local, "Old", "old.nfo"))
 	writeTestFile(t, filepath.Join(local, "Old", "keep.txt"))
 	writeTestFile(t, filepath.Join(local, "GoneDir", "gone2.strm"))
+	writeTestFile(t, filepath.Join(local, "GoneDir", "poster.jpg"))
+	writeTestFile(t, filepath.Join(local, "GoneDir", "fanart.jpg"))
+	writeTestFile(t, filepath.Join(local, "GoneDir", "tvshow.nfo"))
 	writeTestFile(t, filepath.Join(local, "Live", "live.strm"))
 
 	d := &Strm{Addition: Addition{SaveStrmLocalPath: local, SaveLocalMode: SaveLocalSyncMode}}
@@ -167,18 +167,15 @@ func TestDeleteExtraFilesSyncFlow(t *testing.T) {
 		&model.Object{Name: "Live", IsFolder: true},
 	}
 
-	// First sighting only records; nothing moves.
-	deleteExtraFiles(d, local, objs, "")
-	if _, err := os.Stat(filepath.Join(local, "gone.strm")); err != nil {
-		t.Fatalf("gone.strm moved on first sighting: %v", err)
-	}
-
-	// Second sighting confirms and quarantines.
+	// One successful listing confirms the deletion and quarantines.
 	deleteExtraFiles(d, local, objs, "")
 	trash := filepath.Join(local, ".trash", time.Now().Format("20060102"))
 	for _, p := range []string{"gone.strm", "gone-mediainfo.json", "gone.nfo",
 		filepath.Join("Old", "old.strm"), filepath.Join("Old", "old.nfo"),
-		filepath.Join("GoneDir", "gone2.strm")} {
+		filepath.Join("GoneDir", "gone2.strm"),
+		filepath.Join("GoneDir", "poster.jpg"),
+		filepath.Join("GoneDir", "fanart.jpg"),
+		filepath.Join("GoneDir", "tvshow.nfo")} {
 		if _, err := os.Stat(filepath.Join(trash, p)); err != nil {
 			t.Errorf("expected %s quarantined under .trash: %v", p, err)
 		}
@@ -202,35 +199,30 @@ func TestDeleteExtraFilesSyncFlow(t *testing.T) {
 	}
 }
 
-func TestDeleteExtraFilesReappearingClearsRecord(t *testing.T) {
-	orig := syncConfirmInterval
-	syncConfirmInterval = 0
-	defer func() { syncConfirmInterval = orig }()
-
+func TestDeleteExtraFilesPresentListingKeeps(t *testing.T) {
 	local := filepath.Join(t.TempDir(), "strm")
 	writeTestFile(t, filepath.Join(local, "flap.strm"))
 	d := &Strm{Addition: Addition{SaveStrmLocalPath: local, SaveLocalMode: SaveLocalSyncMode}}
 	absent := []model.Obj{&model.Object{Name: "other.strm"}}
 	present := []model.Obj{&model.Object{Name: "flap.strm"}}
 
-	deleteExtraFiles(d, local, absent, "")
+	// Present in a successful listing: kept.
 	deleteExtraFiles(d, local, present, "")
-	// Absent again: re-recorded, not yet confirmed.
-	deleteExtraFiles(d, local, absent, "")
 	if _, err := os.Stat(filepath.Join(local, "flap.strm")); err != nil {
-		t.Fatalf("flap.strm should survive a reappearance cycle: %v", err)
+		t.Fatalf("flap.strm should survive a listing that contains it: %v", err)
+	}
+	// Absent from the next successful listing: quarantined at once.
+	deleteExtraFiles(d, local, absent, "")
+	if _, err := os.Stat(filepath.Join(local, "flap.strm")); !os.IsNotExist(err) {
+		t.Fatalf("flap.strm should be quarantined after one absent listing")
 	}
 }
 
 func TestDeleteExtraFilesEmptyListing(t *testing.T) {
-	orig := syncConfirmInterval
-	syncConfirmInterval = 0
-	defer func() { syncConfirmInterval = orig }()
 
 	local := filepath.Join(t.TempDir(), "strm")
 	writeTestFile(t, filepath.Join(local, "a.strm"))
 	d := &Strm{Addition: Addition{SaveStrmLocalPath: local, SaveLocalMode: SaveLocalSyncMode}}
-	deleteExtraFiles(d, local, nil, "")
 	deleteExtraFiles(d, local, nil, "")
 	if _, err := os.Stat(filepath.Join(local, "a.strm")); err != nil {
 		t.Fatalf("empty listing must never delete: %v", err)
@@ -238,16 +230,12 @@ func TestDeleteExtraFilesEmptyListing(t *testing.T) {
 }
 
 func TestDeleteExtraFilesIncompleteSuspends(t *testing.T) {
-	orig := syncConfirmInterval
-	syncConfirmInterval = 0
-	defer func() { syncConfirmInterval = orig }()
 
 	local := filepath.Join(t.TempDir(), "strm")
 	writeTestFile(t, filepath.Join(local, "a.strm"))
 	d := &Strm{Addition: Addition{SaveStrmLocalPath: local, SaveLocalMode: SaveLocalSyncMode}}
 	d.markIncomplete("root1")
 	objs := []model.Obj{&model.Object{Name: "other.strm"}}
-	deleteExtraFiles(d, local, objs, "root1")
 	deleteExtraFiles(d, local, objs, "root1")
 	deleteExtraFiles(d, local, objs, "")
 	if _, err := os.Stat(filepath.Join(local, "a.strm")); err != nil {
@@ -256,9 +244,6 @@ func TestDeleteExtraFilesIncompleteSuspends(t *testing.T) {
 }
 
 func TestDeleteExtraFilesCap(t *testing.T) {
-	orig := syncConfirmInterval
-	syncConfirmInterval = 0
-	defer func() { syncConfirmInterval = orig }()
 
 	local := filepath.Join(t.TempDir(), "strm")
 	var objs []model.Obj
@@ -270,7 +255,6 @@ func TestDeleteExtraFilesCap(t *testing.T) {
 	}
 	d := &Strm{Addition: Addition{SaveStrmLocalPath: local, SaveLocalMode: SaveLocalSyncMode}}
 	// 25 missing candidates exceed the cap of max(20, 10% of 30) = 20.
-	deleteExtraFiles(d, local, objs, "")
 	deleteExtraFiles(d, local, objs, "")
 	for i := 0; i < 30; i++ {
 		if _, err := os.Stat(filepath.Join(local, fmt.Sprintf("f%d.strm", i))); err != nil {
@@ -288,5 +272,61 @@ func TestDeleteExtraFilesNonSyncUnchanged(t *testing.T) {
 		if _, err := os.Stat(filepath.Join(local, "a.strm")); err != nil {
 			t.Fatalf("mode %q must not delete: %v", mode, err)
 		}
+	}
+}
+
+func TestQuarantineRemovedLocalFile(t *testing.T) {
+	local := filepath.Join(t.TempDir(), "strm")
+	writeTestFile(t, filepath.Join(local, "Movie.strm"))
+	writeTestFile(t, filepath.Join(local, "Movie.nfo"))
+	writeTestFile(t, filepath.Join(local, "Movie-mediainfo.json"))
+	writeTestFile(t, filepath.Join(local, "poster.jpg"))
+	writeTestFile(t, filepath.Join(local, "Other.strm"))
+	d := &Strm{
+		Addition:      Addition{SaveStrmLocalPath: local, SaveLocalMode: SaveLocalSyncMode},
+		supportSuffix: map[string]struct{}{"mkv": {}},
+	}
+	// Explicit OpenList removal of the cloud media file quarantines the
+	// local .strm and its managed siblings immediately; shared poster
+	// and unrelated files stay.
+	d.quarantineRemovedLocal(local, &model.Object{Name: "Movie.mkv"})
+	trash := filepath.Join(local, ".trash", time.Now().Format("20060102"))
+	for _, p := range []string{"Movie.strm", "Movie.nfo", "Movie-mediainfo.json"} {
+		if _, err := os.Stat(filepath.Join(trash, p)); err != nil {
+			t.Errorf("expected %s quarantined: %v", p, err)
+		}
+		if _, err := os.Stat(filepath.Join(local, p)); !os.IsNotExist(err) {
+			t.Errorf("expected %s moved away", p)
+		}
+	}
+	for _, p := range []string{"poster.jpg", "Other.strm"} {
+		if _, err := os.Stat(filepath.Join(local, p)); err != nil {
+			t.Errorf("expected %s to stay: %v", p, err)
+		}
+	}
+}
+
+func TestQuarantineRemovedLocalDir(t *testing.T) {
+	local := filepath.Join(t.TempDir(), "strm")
+	writeTestFile(t, filepath.Join(local, "Show", "Season 01", "ep.strm"))
+	writeTestFile(t, filepath.Join(local, "Show", "poster.jpg"))
+	writeTestFile(t, filepath.Join(local, "Show", "fanart.jpg"))
+	writeTestFile(t, filepath.Join(local, "Show", "tvshow.nfo"))
+	d := &Strm{Addition: Addition{SaveStrmLocalPath: local, SaveLocalMode: SaveLocalSyncMode}}
+	// Whole-directory removal takes shared sidecars and cleans the shell.
+	d.quarantineRemovedLocal(local, &model.Object{Name: "Show", IsFolder: true})
+	trash := filepath.Join(local, ".trash", time.Now().Format("20060102"))
+	for _, p := range []string{
+		filepath.Join("Show", "Season 01", "ep.strm"),
+		filepath.Join("Show", "poster.jpg"),
+		filepath.Join("Show", "fanart.jpg"),
+		filepath.Join("Show", "tvshow.nfo"),
+	} {
+		if _, err := os.Stat(filepath.Join(trash, p)); err != nil {
+			t.Errorf("expected %s quarantined: %v", p, err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(local, "Show")); !os.IsNotExist(err) {
+		t.Errorf("Show directory shell should be removed")
 	}
 }

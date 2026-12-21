@@ -19,14 +19,18 @@ import (
 // driver, a partial page — used to delete every local file the listing did
 // not mention, with no way back. The guards below make that impossible:
 //
-//  1. Incomplete listings suspend deletion (markIncomplete /
-//     hasRecentIncomplete), and an empty listing never deletes.
-//  2. A path must be missing from two listings at least
-//     syncConfirmInterval apart (noteMissing).
-//  3. Each batch is capped (deletionOverCap).
+//  1. Deletion only follows a successful listing: the listing hook
+//     never runs when a listing fails, incomplete listings suspend
+//     deletion (markIncomplete / hasRecentIncomplete), and an empty
+//     listing never deletes. A storage that goes offline therefore
+//     cannot wipe the local tree, while a normal cloud-side deletion
+//     is confirmed by the first successful listing that lacks it.
+//  2. Explicit removals through OpenList (RemoveLocalStrm) quarantine
+//     immediately, with no listing involved.
+//  3. Each listing batch is capped (deletionOverCap).
 //  4. Only files the driver manages are touched (isStrmFileName /
-//     isManagedSibling); shared files such as poster.jpg are never
-//     candidates, and directories are never removed wholesale.
+//     isManagedSibling); shared files such as poster.jpg are only
+//     candidates when their whole directory is gone.
 //  5. Candidates are quarantined under .trash, never deleted
 //     (quarantineFile / quarantineStaleDir).
 //
@@ -49,12 +53,6 @@ var (
 	// syncIncompleteTTL suspends sync deletion for this long after any
 	// source of the listing fails.
 	syncIncompleteTTL = 5 * time.Minute
-	// syncConfirmInterval is the minimum time a path must stay missing
-	// before it is quarantined.
-	syncConfirmInterval = 10 * time.Minute
-	// syncMissingEntryMaxAge bounds the missing-path memory: entries
-	// older than this are dropped when the map grows large.
-	syncMissingEntryMaxAge = 24 * time.Hour
 )
 
 // syncSiblingSuffixes are the extensions a sidecar file may have to be
@@ -97,39 +95,6 @@ func (d *Strm) hasRecentIncomplete(rootKey string) bool {
 		delete(d.incompleteMarks, root)
 	}
 	return false
-}
-
-// noteMissing records that path was absent from a listing and reports
-// whether it has been missing long enough to act on: the first sighting
-// only records, a later sighting at least syncConfirmInterval after the
-// first confirms.
-func (d *Strm) noteMissing(path string) bool {
-	d.syncMu.Lock()
-	defer d.syncMu.Unlock()
-	if d.missingSince == nil {
-		d.missingSince = make(map[string]time.Time)
-	}
-	now := time.Now()
-	if len(d.missingSince) > 4096 {
-		for p, t := range d.missingSince {
-			if now.Sub(t) > syncMissingEntryMaxAge {
-				delete(d.missingSince, p)
-			}
-		}
-	}
-	if first, ok := d.missingSince[path]; ok {
-		return now.Sub(first) >= syncConfirmInterval
-	}
-	d.missingSince[path] = now
-	return false
-}
-
-// clearMissing forgets a path, called when it shows up in a listing again
-// or after it has been quarantined.
-func (d *Strm) clearMissing(path string) {
-	d.syncMu.Lock()
-	defer d.syncMu.Unlock()
-	delete(d.missingSince, path)
 }
 
 // rootKeyForSource resolves a trie source path to its pathMap root key.
@@ -231,15 +196,14 @@ func (d *Strm) quarantineFile(fullPath string) {
 		log.Errorf("strm sync: failed to quarantine %s: %v", fullPath, err)
 		return
 	}
-	d.clearMissing(fullPath)
 	log.Infof("strm sync: quarantined %s -> %s", fullPath, dst)
 }
 
 // quarantineStaleDir quarantines the managed contents of a directory that
-// is confirmed absent from the cloud listing, recursing with the same
-// rules. Children inherit the directory's confirmation. The directory
-// itself is removed only if nothing is left in it; foreign files anchor
-// their directories.
+// is absent from the cloud (confirmed by a successful listing, or removed
+// explicitly through OpenList), recursing with the same rules and taking
+// shared sidecars along. The directory itself is removed only if nothing
+// is left in it; foreign files anchor their directories.
 func (d *Strm) quarantineStaleDir(dir string) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -265,7 +229,13 @@ func (d *Strm) quarantineStaleDir(dir string) {
 			d.quarantineStaleDir(fullPath)
 			continue
 		}
-		if isStrmFileName(name) || isManagedSibling(name, stems) {
+		// The whole directory is gone, so shared sidecars
+		// (poster.jpg, fanart.jpg, tvshow.nfo, ...) go with it:
+		// any file with a managed sidecar extension is quarantined,
+		// not just stem-matched siblings. Foreign files (keep.txt)
+		// still anchor the directory.
+		_, sidecarExt := syncSiblingSuffixes[strings.ToLower(utils.SourceExt(name))]
+		if isStrmFileName(name) || isManagedSibling(name, stems) || sidecarExt {
 			d.quarantineFile(fullPath)
 		}
 	}

@@ -32,6 +32,24 @@ func HandleObjsUpdateHook(ctx context.Context, parent string, objs []model.Obj) 
 	}
 }
 
+// ObjRemoveHook is called after an object has been successfully removed
+// through OpenList (explicit user/internal deletion, as opposed to an
+// object merely being absent from a listing). fullPath is the object's
+// full mount path; obj is the object as it was before removal.
+type ObjRemoveHook = func(ctx context.Context, fullPath string, obj model.Obj)
+
+var objRemoveHooks = make([]ObjRemoveHook, 0)
+
+func RegisterObjRemoveHook(hook ObjRemoveHook) {
+	objRemoveHooks = append(objRemoveHooks, hook)
+}
+
+func HandleObjRemoveHook(ctx context.Context, fullPath string, obj model.Obj) {
+	for _, hook := range objRemoveHooks {
+		hook(ctx, fullPath, obj)
+	}
+}
+
 // Setting
 type SettingItemHook func(item *model.SettingItem) error
 

@@ -612,6 +612,9 @@ func Remove(ctx context.Context, storage driver.Driver, path string) error {
 		err = s.Remove(ctx, model.UnwrapObjName(rawObj))
 		if err == nil {
 			Cache.removeDirectoryObject(storage, dirPath, rawObj)
+			if ctx.Value(conf.SkipHookKey) == nil {
+				HandleObjRemoveHook(ctx, utils.GetFullPath(storage.GetStorage().MountPath, path), rawObj)
+			}
 		}
 	default:
 		return errs.NotImplement

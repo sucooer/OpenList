@@ -191,9 +191,9 @@ func isSameContent(localPath string, size int64, rc io.Reader) (bool, error) {
 
 // deleteExtraFiles mirrors cloud deletions into the local strm tree, but
 // only in sync mode and only behind the guards in sync_guard.go: it never
-// deletes on an empty or recently-incomplete listing, it requires a path
-// to be missing from two listings, it caps each batch, it only touches
-// files the driver manages, and it quarantines instead of deleting.
+// deletes on an empty or recently-incomplete listing, it caps each batch,
+// it only touches files the driver manages, and it quarantines instead of
+// deleting. One successful listing is enough to confirm a deletion.
 func deleteExtraFiles(driver *Strm, localPath string, objs []model.Obj, rootKey string) {
 	if driver.SaveLocalMode != SaveLocalSyncMode {
 		return
@@ -217,7 +217,6 @@ func deleteExtraFiles(driver *Strm, localPath string, objs []model.Obj, rootKey 
 	presentDirs := make(map[string]struct{}, len(objs))
 	for _, obj := range objs {
 		objPath := filepath.Join(localPath, obj.GetName())
-		driver.clearMissing(objPath)
 		if obj.IsDir() {
 			presentDirs[objPath] = struct{}{}
 		} else {
@@ -244,17 +243,12 @@ func deleteExtraFiles(driver *Strm, localPath string, objs []model.Obj, rootKey 
 			missingStrm = append(missingStrm, fullPath)
 		}
 	}
-	var eligibleStrm, eligibleDirs []string
-	for _, p := range missingStrm {
-		if driver.noteMissing(p) {
-			eligibleStrm = append(eligibleStrm, p)
-		}
-	}
-	for _, p := range missingDirs {
-		if driver.noteMissing(p) {
-			eligibleDirs = append(eligibleDirs, p)
-		}
-	}
+	// This hook only runs after a successful listing, and the guards
+	// above have already refused empty and recently-incomplete
+	// listings, so absence from this listing is confirmation enough:
+	// no second listing is required. (A storage that is offline fails
+	// its listing and never reaches here.)
+	eligibleStrm, eligibleDirs := missingStrm, missingDirs
 	decisions := len(eligibleStrm) + len(eligibleDirs)
 	if decisions == 0 {
 		return
@@ -294,6 +288,94 @@ func deleteExtraFiles(driver *Strm, localPath string, objs []model.Obj, rootKey 
 	}
 }
 
+// RemoveLocalStrm mirrors an explicit removal through OpenList into the
+// local strm tree immediately: the user deleted the cloud object on
+// purpose, so no listing confirmation is needed. Sync mode only, and
+// everything is quarantined under .trash, never deleted outright.
+func RemoveLocalStrm(ctx context.Context, fullPath string, obj model.Obj) {
+	fullPath = utils.FixAndCleanPath(fullPath)
+	_ = strmTrie.VisitPrefixes(patricia.Prefix(fullPath), func(needPathPrefix patricia.Prefix, item patricia.Item) error {
+		strmDrivers := item.([]*Strm)
+		needPath := string(needPathPrefix)
+		restPath := strings.TrimPrefix(fullPath, needPath)
+		if len(restPath) > 0 && restPath[0] != '/' {
+			return nil
+		}
+		if restPath == "" || restPath == "/" {
+			return nil
+		}
+		for _, driver := range strmDrivers {
+			if driver.SaveLocalMode != SaveLocalSyncMode {
+				continue
+			}
+			relParent := strings.TrimPrefix(
+				stdpath.Join(stdpath.Base(needPath), stdpath.Dir(restPath)),
+				utils.GetActualMountPath(driver.MountPath))
+			localParentPath := stdpath.Join(driver.SaveStrmLocalPath, relParent)
+			driver.quarantineRemovedLocal(localParentPath, obj)
+		}
+		return nil
+	})
+}
+
+// quarantineRemovedLocal quarantines the local counterpart of an
+// explicitly removed cloud object: a directory takes its whole managed
+// contents (including shared sidecars) with it; a media file takes its
+// .strm and managed siblings; a sidecar file takes just itself.
+func (d *Strm) quarantineRemovedLocal(localParentPath string, obj model.Obj) {
+	name := obj.GetName()
+	if obj.IsDir() {
+		localDir := filepath.Join(localParentPath, name)
+		if info, err := os.Stat(localDir); err == nil && info.IsDir() {
+			d.quarantineStaleDir(localDir)
+		}
+		return
+	}
+	ext := strings.ToLower(utils.SourceExt(name))
+	if _, ok := d.supportSuffix[ext]; ok {
+		stem := strings.TrimSuffix(name, utils.SourceExt(name))
+		// Local .strm name mirrors convert2strmObjs: the source
+		// extension (without dot) is replaced by "strm", so the stem
+		// here keeps its trailing dot ("Movie." -> "Movie.strm").
+		strmName := stem + "strm"
+		if !isStrmFileName(strmName) {
+			strmName = stem + ".strm"
+		}
+		stems := map[string]struct{}{strings.TrimSuffix(strmName, ".strm"): {}}
+		entries, err := os.ReadDir(localParentPath)
+		if err == nil {
+			for _, entry := range entries {
+				if entry.IsDir() || entry.Name() == strmName {
+					continue
+				}
+				if isManagedSibling(entry.Name(), stems) {
+					d.quarantineFile(filepath.Join(localParentPath, entry.Name()))
+				}
+			}
+		}
+		localStrm := filepath.Join(localParentPath, strmName)
+		if _, err := os.Stat(localStrm); err == nil {
+			d.quarantineFile(localStrm)
+		}
+		return
+	}
+	// Download-type and sidecar files are mirrored under their own name.
+	if _, ok := d.downloadSuffix[ext]; ok {
+		localFile := filepath.Join(localParentPath, name)
+		if _, err := os.Stat(localFile); err == nil {
+			d.quarantineFile(localFile)
+		}
+		return
+	}
+	if _, ok := syncSiblingSuffixes[ext]; ok {
+		localFile := filepath.Join(localParentPath, name)
+		if _, err := os.Stat(localFile); err == nil {
+			d.quarantineFile(localFile)
+		}
+	}
+}
+
 func init() {
 	op.RegisterObjsUpdateHook(UpdateLocalStrm)
+	op.RegisterObjRemoveHook(RemoveLocalStrm)
 }

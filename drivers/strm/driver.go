@@ -31,11 +31,10 @@ type Strm struct {
 	downloadSuffix map[string]struct{}
 	minSizeBytes   int64
 
-	// syncMu guards incompleteMarks and missingSince, the state behind
-	// the sync-mode deletion guards in sync_guard.go.
+	// syncMu guards incompleteMarks, the state behind the sync-mode
+	// deletion guards in sync_guard.go.
 	syncMu          sync.Mutex
 	incompleteMarks map[string]time.Time
-	missingSince    map[string]time.Time
 }
 
 func (d *Strm) Config() driver.Config {
@@ -139,7 +138,6 @@ func (d *Strm) Drop(ctx context.Context) error {
 	d.supportSuffix = nil
 	d.syncMu.Lock()
 	d.incompleteMarks = nil
-	d.missingSince = nil
 	d.syncMu.Unlock()
 	for path := range strings.SplitSeq(d.Paths, "\n") {
 		RemoveStrm(utils.FixAndCleanPath(strings.TrimSpace(path)), d)
